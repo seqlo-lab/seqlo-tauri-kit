@@ -25,6 +25,7 @@
 //!   [`notify::NotifyController::dispatch`] 投递。
 
 pub mod config;
+pub mod menu;
 pub mod migration;
 pub mod notify;
 pub mod splash;
