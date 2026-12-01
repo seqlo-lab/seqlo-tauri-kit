@@ -182,6 +182,13 @@ fn show_splash_once(app: &AppHandle) {
         let Some(splash) = handle.get_webview_window(labels.splash) else {
             return;
         };
+        // Windows WebView2 默认把 prefers-color-scheme 钉在 light，不跟随系统；
+        // splash.html 只靠 media query 探测主题，于是在深色桌面上仍是白底。
+        // macOS 的 WKWebView 天然跟随系统，所以此前只有 Windows 出问题。
+        // 显式 set_theme(None) = 跟随系统（WebView2 侧设为 AUTO），
+        // 让 splash 页面 media query 拿到真实系统外观；必须在 show 之前设。
+        // 用户应用内主题偏好此时尚未上报（KV 未就绪），splash 用系统主题是合理近似。
+        let _ = splash.set_theme(None);
         #[cfg(target_os = "macos")]
         set_splash_alpha(&splash, 0.0);
         if let Some(ctrl) = handle.try_state::<SplashController>() {

@@ -28,5 +28,7 @@ pub mod config;
 pub mod menu;
 pub mod migration;
 pub mod notify;
+/// Windows 控制台黑窗治理（`no_console_window` 给子进程加 `CREATE_NO_WINDOW`）。
+pub mod process;
 pub mod splash;
 pub mod window;

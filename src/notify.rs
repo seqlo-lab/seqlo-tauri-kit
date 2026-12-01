@@ -747,8 +747,8 @@ pub fn open_notification_settings() -> Result<(), String> {
     {
         let mut cmd = std::process::Command::new("cmd");
         cmd.args(["/C", "start", "ms-settings:notifications"]);
-        // Windows 控制台子系统进程默认会弹黑窗；CREATE_NO_WINDOW 静默执行。
-        cmd.creation_flags(0x08000000);
+        // Windows 控制台子系统进程默认会弹黑窗；统一走 kit helper 静默执行。
+        crate::process::no_console_window(&mut cmd);
         cmd.spawn()
             .map(|_| ())
             .map_err(|e| format!("打开系统设置失败：{e}"))

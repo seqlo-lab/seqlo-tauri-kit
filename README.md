@@ -280,3 +280,15 @@ cargo test -p vc-desktop-kit    # 49 个单测：config/migration/splash/window/
   worktree 若无前端构建产物，需先 `pnpm build`（或放占位 `dist/index.html`）。
 - 沙箱/受限环境可能禁止 spawn 外部命令（如 `ps`），依赖它的测试会失败，属
   环境限制而非代码问题。
+
+## 平台踩坑经验
+
+跨平台项目（尤其 Mac 正常、Windows 出错时）的实战复盘，见
+[`docs/windows-platform-pitfalls.md`](./docs/windows-platform-pitfalls.md)：
+
+- **黑窗**：子进程 spawn 加 `CREATE_NO_WINDOW`（[`process::no_console_window`](./src/process.rs)）
+- **ffmpeg Spawn-fail**：Windows 从 `resource_dir` 解析随包 externalBin 绝对路径
+- **裂图（最隐蔽）**：asset protocol URL scheme 跨平台差异——Mac 用 `asset://localhost/`，
+  **Windows WebView2 用 `http://asset.localhost/`**，硬编码 `asset://` 会导致"无法加载响应数据"
+- **路径分隔符混乱**：Windows dialog 返回路径混用 `/` `\`，授权 scope 前需规范化
+- **编译产物路径**：启动脚本的 target（GNU/MSVC）要与 `cargo build` 一致
