@@ -8,6 +8,9 @@
 //!   失败整体回滚并返回错误（上层终止启动），重启可安全重试；
 //! - 已应用脚本内容不可变：checksum 不匹配（或库里出现当前程序不包含的版本）即拒绝启动，
 //!   防止「改老脚本」与「程序降级」两类事故。
+//! - 启动前可先用 [`applied_versions_outside_registry`] 做**只读预检**：宿主据此在
+//!   「库由更新版本创建」时给用户可执行的出口（升级 / 备份重置），而不是直接 panic。
+//!   预检发生在任何写操作之前，不会碰更新版本的数据。
 //!
 //! 注意：本模块全部入口都是 `async`，需在一个 tokio runtime 内调用
 //! （Tauri 2 的 setup / 后台线程天然满足）。宿主侧统一使用 sqlx 的 [`SqlitePool`]，
@@ -91,6 +94,18 @@ pub async fn run_with(
     migrations: &[Migration],
     baseline: i64,
 ) -> Result<(), String> {
+    // 防降级预检必须在任何写操作之前：更新版本的库只读检查，绝不补基线 / 补登记。
+    let ahead = applied_versions_outside_registry(pool, migrations).await?;
+    if !ahead.is_empty() {
+        // 版本明细只进日志（给排障），返回给宿主的错误文案不暴露具体版本号。
+        eprintln!(
+            "[MIGRATION] 库中已应用当前注册表不存在的版本 {:?}（当前最高支持 {:?}），拒绝启动",
+            ahead,
+            latest_version(migrations)
+        );
+        return Err(database_ahead_message());
+    }
+
     sqlx::query(HISTORY_DDL)
         .execute(pool)
         .await
@@ -117,16 +132,6 @@ pub async fn run_with(
         map
     };
 
-    // 防降级：库里的版本必须都能在当前程序的注册表中找到。
-    for v in applied.keys() {
-        if !migrations.iter().any(|m| m.version == *v) {
-            return Err(format!(
-                "数据库已应用当前程序不包含的迁移 V{}（疑似版本降级），拒绝启动",
-                v
-            ));
-        }
-    }
-
     for m in migrations {
         if let Some(old_checksum) = applied.get(&m.version) {
             if old_checksum != &m.checksum() {
@@ -140,6 +145,55 @@ pub async fn run_with(
         apply_one(pool, m).await?;
     }
     Ok(())
+}
+
+/// 只读预检：返回库中已成功应用、但当前注册表不包含的版本号（升序）。
+///
+/// `schema_history` 不存在（全新库 / 尚未迁移）时返回空列表。本函数不写任何状态，
+/// 宿主可在启动早期调用它判断「库比程序新」，再决定是提示升级、备份重置还是拒绝启动。
+pub async fn applied_versions_outside_registry(
+    pool: &SqlitePool,
+    migrations: &[Migration],
+) -> Result<Vec<i64>, String> {
+    let has_history: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_history'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("检查迁移历史表失败: {e}"))?;
+    if has_history == 0 {
+        return Ok(Vec::new());
+    }
+
+    let rows = sqlx::query(
+        "SELECT version FROM schema_history \
+         WHERE type = 'SQL' AND success = 1 ORDER BY version",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("读取迁移历史失败: {e}"))?;
+
+    let known: std::collections::HashSet<i64> = migrations.iter().map(|m| m.version).collect();
+    let mut out = Vec::new();
+    for row in rows {
+        let v: i64 = row.try_get(0).map_err(|e| e.to_string())?;
+        if !known.contains(&v) {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+/// 当前注册表支持的最高版本（空注册表返回 `None`）。
+pub fn latest_version(migrations: &[Migration]) -> Option<i64> {
+    migrations.iter().map(|m| m.version).max()
+}
+
+/// 「库比程序新」的统一错误文案：只说明不兼容与下一步，不向用户暴露具体版本号。
+pub fn database_ahead_message() -> String {
+    "数据库版本与当前程序不兼容（疑似版本降级），拒绝启动。\
+     请升级到最新版本后再打开；本次未修改任何数据。"
+        .to_string()
 }
 
 /// 带外缝合：版本未登记但探针确认其结构变更已被更早的非版本化引导代码完成时，
@@ -546,7 +600,45 @@ mod tests {
         run_with(&pool, &[v4], DEFAULT_BASELINE).await.unwrap();
         // 新程序的注册表里没有 V4（降级场景）
         let err = run_with(&pool, &[], DEFAULT_BASELINE).await.unwrap_err();
-        assert!(err.contains("V4") && err.contains("降级"), "错误信息: {err}");
+        assert!(err.contains("不兼容"), "错误信息: {err}");
+        assert!(!err.contains("V4"), "提示不应暴露具体版本号: {err}");
+        assert!(err.contains("未修改任何数据"), "错误信息: {err}");
+    }
+
+    #[tokio::test]
+    async fn preflight_reports_only_versions_outside_registry() {
+        let pool = open_mem().await;
+        let v4 = mg(4, "a", "CREATE TABLE t (x INTEGER);");
+        let v5 = mg(5, "b", "CREATE TABLE u (x INTEGER);");
+        run_with(&pool, &[v4, v5], DEFAULT_BASELINE).await.unwrap();
+
+        let ahead = applied_versions_outside_registry(&pool, &[
+            Migration {
+                version: 4,
+                name: "a",
+                sql: "CREATE TABLE t (x INTEGER);",
+                already_applied: None,
+            },
+        ])
+        .await
+        .unwrap();
+        assert_eq!(ahead, vec![5], "只报告当前注册表没有的 V5");
+        assert_eq!(latest_version(&[mg(4, "a", ""), mg(5, "b", "")]), Some(5));
+    }
+
+    #[tokio::test]
+    async fn preflight_is_empty_for_fresh_or_legacy_db() {
+        // 全新库：schema_history 不存在也不应报错。
+        let fresh = open_mem().await;
+        let ahead = applied_versions_outside_registry(&fresh, &[]).await.unwrap();
+        assert!(ahead.is_empty());
+        // 旧库只有业务表、没有迁移历史：同样视为无已应用版本。
+        let legacy = open_mem().await;
+        sqlx::query("CREATE TABLE legacy (x INTEGER)")
+            .execute(&legacy)
+            .await
+            .unwrap();
+        assert!(applied_versions_outside_registry(&legacy, &[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]
